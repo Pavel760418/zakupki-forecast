@@ -45,6 +45,7 @@ from excel.formatting import (
     autosize_columns,
     style_header_row,
 )
+from data.identity import display_article, display_code
 from utils.helpers import ensure_output_dir, safe_str, timestamp_filename
 
 logger = logging.getLogger("zakupki_forecast.excel")
@@ -56,29 +57,31 @@ COL = {
     "store": 2,
     "supplier": 3,
     "alt_supplier": 4,
-    "sku": 5,
-    "name": 6,
-    "barcode": 7,
-    "uom": 8,
-    "quantum": 9,
-    "stock": 10,
-    "sales": 11,
-    "trend": 12,
-    "line_coef": 13,
-    "abc": 14,
-    "avg_daily": 15,
-    "forecast": 16,
-    "safety": 17,
-    "need": 18,
-    "raw_order": 19,
-    "rec_order": 20,
-    "cover": 21,
-    "status": 22,
-    "risk": 23,
-    "light": 24,
-    "price": 25,
-    "order_sum": 26,
-    "note": 27,
+    "code": 5,
+    "sku": 6,
+    "name": 7,
+    "barcode": 8,
+    "uom": 9,
+    "quantum": 10,
+    "stock": 11,
+    "sales": 12,
+    "trend": 13,
+    "line_coef": 14,
+    "abc": 15,
+    "avg_daily": 16,
+    "forecast": 17,
+    "safety": 18,
+    "need": 19,
+    "raw_order": 20,
+    "rec_order": 21,
+    "cover": 22,
+    "status": 23,
+    "risk": 24,
+    "light": 25,
+    "price": 26,
+    "retail_price": 27,
+    "order_sum": 28,
+    "note": 29,
 }
 
 HEADERS = [
@@ -86,6 +89,7 @@ HEADERS = [
     "Магазин",
     "Поставщик",
     "Альтернативный поставщик",
+    "Код",
     "Артикул",
     "Наименование",
     "Штрихкод",
@@ -107,6 +111,7 @@ HEADERS = [
     "Риск",
     "Светофор",
     "Цена приходная",
+    "Цена розничная",
     "Сумма заказа",
     "Комментарий закупщика",
 ]
@@ -261,7 +266,7 @@ def _build_instruction(
         ("", False, 11),
         ("3. Что МОЖНО редактировать (жёлтые ячейки)", True, 13),
         ("На «01_Настройки»: дни периода продаж, дни периода заказа, коэф. заказа, uplift/downlift, safety stock, пороги.", False, 11),
-        ("На «03_Расчёт_заказа»: Остаток, Продажи, Тренд, Коэф. строки, ABC, Цена приходная, Комментарий, Наименование.", False, 11),
+        ("На «03_Расчёт_заказа»: Код, Артикул, Остаток, Продажи, Тренд, Коэф. строки, ABC, Цена приходная, Цена розничная, Комментарий, Наименование. Поставщик и цены берутся из отчёта «Товары: остатки, ОСГ, продажи» (или из старых остатков с ценами), при отсутствии — из справочника привязки.", False, 11),
         ("Можно добавлять строки ВНИЗУ таблицы, копируя формулы с соседней строки.", False, 11),
         ("", False, 11),
         ("4. Что НЕЛЬЗЯ редактировать (зелёные / расчётные)", True, 13),
@@ -415,7 +420,7 @@ def _build_dashboard(wb: Workbook, df: pd.DataFrame, meta: Dict[str, Any]) -> No
     ws["A19"] = "ТОП приоритетных позиций (критично / OOS / A)"
     ws["A19"].font = Font(bold=True, size=12, color="1F4E79")
     top = df.sort_values("priority").head(15)
-    headers = ["Артикул", "Наименование", "ABC", "Остаток", "Заказ", "Статус", "Светофор"]
+    headers = ["Код", "Артикул", "Наименование", "ABC", "Остаток", "Заказ", "Статус", "Светофор"]
     for i, h in enumerate(headers, 1):
         cell = ws.cell(row=20, column=i, value=h)
         cell.fill = FILL_HEADER
@@ -423,7 +428,8 @@ def _build_dashboard(wb: Workbook, df: pd.DataFrame, meta: Dict[str, Any]) -> No
         cell.border = THIN
     for r_i, (_, row) in enumerate(top.iterrows(), start=21):
         vals = [
-            row["sku"],
+            display_code(row),
+            display_article(row),
             row["name"],
             row["abc_class"],
             row["stock"],
@@ -434,7 +440,7 @@ def _build_dashboard(wb: Workbook, df: pd.DataFrame, meta: Dict[str, Any]) -> No
         for c_i, v in enumerate(vals, 1):
             cell = ws.cell(row=r_i, column=c_i, value=v if not isinstance(v, float) else round(v, 3))
             cell.border = THIN
-            if c_i == 2:
+            if c_i == 3:
                 cell.alignment = ALIGN_WRAP
 
     # ABC counts for chart
@@ -548,7 +554,9 @@ def _build_main_calc(wb: Workbook, df: pd.DataFrame, meta: Dict[str, Any]) -> No
         COL["quantum"]: "Квант упаковки (шт). Заказ и перемещения округляются вверх до кванта.",
         COL["alt_supplier"]: "Другой поставщик с той же / похожей позицией в справочнике привязки",
         COL["rec_order"]: "Итоговый заказ (формула + округление до кванта в модуле)",
-        COL["price"]: "Цена приходная из справочника, можно поправить",
+        COL["price"]: "Цена приходная из отчёта 1С (последнее поступление) или справочника, можно поправить",
+        COL["retail_price"]: "Цена розничная из отчёта 1С (тип цен склада на дату остатков)",
+        COL["code"]: "Код номенклатуры 1С. Сопоставление остатков и продаж идёт в первую очередь по коду.",
         COL["note"]: "Свободный комментарий",
     }
     for col, tip in tips.items():
@@ -562,6 +570,7 @@ def _build_main_calc(wb: Workbook, df: pd.DataFrame, meta: Dict[str, Any]) -> No
     fc_l = _col_letter("forecast")
     store_l = _col_letter("store")
     sku_l = _col_letter("sku")
+    code_l = _col_letter("code")
     data_last = len(df) + 2
     sf_l = _col_letter("safety")
     need_l = _col_letter("need")
@@ -576,7 +585,8 @@ def _build_main_calc(wb: Workbook, df: pd.DataFrame, meta: Dict[str, Any]) -> No
         ws.cell(row=r, column=COL["store"], value=safe_str(row.get("store", NETWORK_STORE_LABEL)))
         ws.cell(row=r, column=COL["supplier"], value=safe_str(row.get("supplier_name", "")))
         ws.cell(row=r, column=COL["alt_supplier"], value=safe_str(row.get("alt_supplier", "")))
-        ws.cell(row=r, column=COL["sku"], value=safe_str(row["sku"]))
+        ws.cell(row=r, column=COL["code"], value=display_code(row))
+        ws.cell(row=r, column=COL["sku"], value=display_article(row))
         name_cell = ws.cell(row=r, column=COL["name"], value=safe_str(row["name"]))
         name_cell.alignment = ALIGN_WRAP
         ws.cell(row=r, column=COL["barcode"], value=safe_str(row.get("barcode", "")))
@@ -591,6 +601,8 @@ def _build_main_calc(wb: Workbook, df: pd.DataFrame, meta: Dict[str, Any]) -> No
         abc_cell = ws.cell(row=r, column=COL["abc"], value=str(row["abc_class"]))
         price_cell = ws.cell(row=r, column=COL["price"], value=float(row.get("purchase_price", 0) or 0))
         price_cell.number_format = "#,##0.00"
+        retail_cell = ws.cell(row=r, column=COL["retail_price"], value=float(row.get("retail_price", 0) or 0))
+        retail_cell.number_format = "#,##0.00"
 
         for cell in (stock_cell, sales_cell, trend_cell, coef_cell, abc_cell, name_cell, price_cell, q_cell):
             cell.fill = FILL_EDIT
@@ -606,14 +618,23 @@ def _build_main_calc(wb: Workbook, df: pd.DataFrame, meta: Dict[str, Any]) -> No
         avg_formula = f"=IF('01_Настройки'!$B$5=0,0,{sales_l}{r}/'01_Настройки'!$B$5)"
         trend_expr = trend_l + str(r)
         if is_flagman_analog_store(store_name) and data_last >= 3:
-            flag_sales = (
+            # Сопоставление с Флагманом: сначала код, если пуст — артикул.
+            id_sales = (
+                f'IF({code_l}{r}<>"",'
                 f'SUMIFS(${sales_l}$3:${sales_l}${data_last},${store_l}$3:${store_l}${data_last},"Флагман",'
-                f'${sku_l}$3:${sku_l}${data_last},{sku_l}{r})'
+                f'${code_l}$3:${code_l}${data_last},{code_l}{r}),'
+                f'SUMIFS(${sales_l}$3:${sales_l}${data_last},${store_l}$3:${store_l}${data_last},"Флагман",'
+                f'${sku_l}$3:${sku_l}${data_last},{sku_l}{r}))'
             )
-            flag_trend = (
+            id_trend = (
+                f'IF({code_l}{r}<>"",'
                 f'SUMIFS(${trend_l}$3:${trend_l}${data_last},${store_l}$3:${store_l}${data_last},"Флагман",'
-                f'${sku_l}$3:${sku_l}${data_last},{sku_l}{r})'
+                f'${code_l}$3:${code_l}${data_last},{code_l}{r}),'
+                f'SUMIFS(${trend_l}$3:${trend_l}${data_last},${store_l}$3:${store_l}${data_last},"Флагман",'
+                f'${sku_l}$3:${sku_l}${data_last},{sku_l}{r}))'
             )
+            flag_sales = id_sales
+            flag_trend = id_trend
             use_analog = (
                 f'OR({sales_l}{r}<=0,AND({flag_sales}>0,{sales_l}{r}<\'01_Настройки\'!$B$23*{flag_sales}))'
             )
@@ -713,11 +734,14 @@ def _build_main_calc(wb: Workbook, df: pd.DataFrame, meta: Dict[str, Any]) -> No
     else:
         ws.auto_filter.ref = f"A2:{get_column_letter(len(HEADERS))}{max(last_row, 2)}"
 
-    ws.freeze_panes = "G3"
+    ws.freeze_panes = "H3"
     ws.column_dimensions[_col_letter("name")].width = 55
     ws.column_dimensions[_col_letter("store")].width = 22
     ws.column_dimensions[_col_letter("supplier")].width = 28
     ws.column_dimensions[_col_letter("alt_supplier")].width = 32
+    ws.column_dimensions[_col_letter("code")].width = 14
+    ws.column_dimensions[_col_letter("sku")].width = 16
+    ws.column_dimensions[_col_letter("retail_price")].width = 14
     for col in range(1, len(HEADERS) + 1):
         letter = get_column_letter(col)
         if letter in {
@@ -739,9 +763,10 @@ def _build_abc_sheet(wb: Workbook, df: pd.DataFrame) -> None:
     ws["A1"] = "ABC-АНАЛИЗ (по доле продаж)"
     ws["A1"].font = Font(bold=True, size=14, color="FFFFFF")
     ws["A1"].fill = FILL_HEADER
-    ws.merge_cells("A1:H1")
+    ws.merge_cells("A1:I1")
 
     cols = [
+        "code",
         "sku",
         "name",
         "abc_class",
@@ -752,6 +777,7 @@ def _build_abc_sheet(wb: Workbook, df: pd.DataFrame) -> None:
         "abc_cum_share",
     ]
     titles = [
+        "Код",
         "Артикул",
         "Наименование",
         "ABC",
@@ -770,7 +796,8 @@ def _build_abc_sheet(wb: Workbook, df: pd.DataFrame) -> None:
     view = df.sort_values("abc_rank") if "abc_rank" in df.columns else df
     for i, (_, row) in enumerate(view.iterrows(), start=3):
         values = [
-            row["sku"],
+            display_code(row),
+            display_article(row),
             row["name"],
             row["abc_class"],
             int(row.get("abc_rank", i - 2)),
@@ -782,9 +809,9 @@ def _build_abc_sheet(wb: Workbook, df: pd.DataFrame) -> None:
         for c, v in enumerate(values, 1):
             cell = ws.cell(row=i, column=c, value=v)
             cell.border = THIN
-            if c == 2:
-                cell.alignment = ALIGN_WRAP
             if c == 3:
+                cell.alignment = ALIGN_WRAP
+            if c == 4:
                 abc = str(v)
                 if abc == "A":
                     cell.fill = PatternFill("solid", fgColor=SETTINGS["color_a"])
@@ -795,9 +822,9 @@ def _build_abc_sheet(wb: Workbook, df: pd.DataFrame) -> None:
 
     last = 2 + len(view)
     if len(view):
-        ws.auto_filter.ref = f"A2:H{last}"
+        ws.auto_filter.ref = f"A2:I{last}"
     ws.freeze_panes = "A3"
-    autosize_columns(ws, name_col=2)
+    autosize_columns(ws, name_col=3)
 
 
 def _build_filtered_sheet(wb: Workbook, subset: pd.DataFrame, title: str, header: str) -> None:
@@ -805,9 +832,10 @@ def _build_filtered_sheet(wb: Workbook, subset: pd.DataFrame, title: str, header
     ws["A1"] = header
     ws["A1"].font = Font(bold=True, size=14, color="FFFFFF")
     ws["A1"].fill = FILL_HEADER
-    ws.merge_cells("A1:J1")
+    ws.merge_cells("A1:K1")
 
     titles = [
+        "Код",
         "Артикул",
         "Наименование",
         "ABC",
@@ -828,7 +856,8 @@ def _build_filtered_sheet(wb: Workbook, subset: pd.DataFrame, title: str, header
     subset = subset.sort_values("priority") if "priority" in subset.columns else subset
     for i, (_, row) in enumerate(subset.iterrows(), start=3):
         vals = [
-            row.get("sku", ""),
+            display_code(row),
+            display_article(row),
             row.get("name", ""),
             row.get("abc_class", ""),
             float(row.get("stock", 0) or 0),
@@ -842,15 +871,15 @@ def _build_filtered_sheet(wb: Workbook, subset: pd.DataFrame, title: str, header
         for c, v in enumerate(vals, 1):
             cell = ws.cell(row=i, column=c, value=v)
             cell.border = THIN
-            if c == 2:
+            if c == 3:
                 cell.alignment = ALIGN_WRAP
 
     last = max(2 + len(subset), 2)
-    ws.auto_filter.ref = f"A2:J{last}"
+    ws.auto_filter.ref = f"A2:K{last}"
     ws.freeze_panes = "A3"
     if subset.empty:
         ws["A3"] = "Нет позиций в этой категории — отличный знак."
-    autosize_columns(ws, name_col=2)
+    autosize_columns(ws, name_col=3)
 
 
 def _build_trends_sheet(wb: Workbook, df: pd.DataFrame) -> None:
@@ -858,9 +887,10 @@ def _build_trends_sheet(wb: Workbook, df: pd.DataFrame) -> None:
     ws["A1"] = "ТРЕНДЫ ПРОДАЖ (1-я vs 2-я половина периода)"
     ws["A1"].font = Font(bold=True, size=14, color="FFFFFF")
     ws["A1"].fill = FILL_HEADER
-    ws.merge_cells("A1:I1")
+    ws.merge_cells("A1:J1")
 
     titles = [
+        "Код",
         "Артикул",
         "Наименование",
         "ABC",
@@ -880,7 +910,8 @@ def _build_trends_sheet(wb: Workbook, df: pd.DataFrame) -> None:
     view = df.sort_values("trend_coef", ascending=False)
     for i, (_, row) in enumerate(view.iterrows(), start=3):
         vals = [
-            row["sku"],
+            display_code(row),
+            display_article(row),
             row["name"],
             row["abc_class"],
             float(row.get("sales_h1", 0) or 0),
@@ -893,9 +924,9 @@ def _build_trends_sheet(wb: Workbook, df: pd.DataFrame) -> None:
         for c, v in enumerate(vals, 1):
             cell = ws.cell(row=i, column=c, value=v)
             cell.border = THIN
-            if c == 2:
+            if c == 3:
                 cell.alignment = ALIGN_WRAP
-            if c == 7:
+            if c == 8:
                 label = str(v)
                 if label == "Рост":
                     cell.fill = PatternFill("solid", fgColor=SETTINGS["color_ok"])
@@ -903,9 +934,9 @@ def _build_trends_sheet(wb: Workbook, df: pd.DataFrame) -> None:
                     cell.fill = PatternFill("solid", fgColor=SETTINGS["color_warning"])
 
     last = max(2 + len(view), 2)
-    ws.auto_filter.ref = f"A2:I{last}"
+    ws.auto_filter.ref = f"A2:J{last}"
     ws.freeze_panes = "A3"
-    autosize_columns(ws, name_col=2)
+    autosize_columns(ws, name_col=3)
 
 
 def _build_supplier_order_sheet(
@@ -936,6 +967,8 @@ def _build_supplier_order_sheet(
         titles.append("Поставщик")
     titles.extend(
         [
+            "Код",
+            "Артикул",
             "Наименование",
             "Штрихкод",
             "Ед.",
@@ -995,6 +1028,8 @@ def _build_supplier_order_sheet(
             vals.append(safe_str(row.get("supplier_name", "")))
         vals.extend(
             [
+                display_code(row),
+                display_article(row),
                 safe_str(row.get("name", "")),
                 safe_str(row.get("barcode", "")),
                 safe_str(row.get("uom", "")),
@@ -1006,7 +1041,7 @@ def _build_supplier_order_sheet(
             ]
         )
         r = n + 3
-        name_idx = 1 + int(include_store) + int(include_supplier) + 1
+        name_idx = 1 + int(include_store) + int(include_supplier) + 3
         # ... Квант, Заказ, Цена, Сумма, Альт.поставщик
         quantum_idx = len(titles) - 4
         qty_idx = len(titles) - 3
@@ -1046,7 +1081,7 @@ def _build_supplier_order_sheet(
         ws.auto_filter.ref = f"A3:{get_column_letter(len(titles))}4"
         ws.freeze_panes = "A4"
 
-    name_col = 2 + int(include_store) + int(include_supplier)
+    name_col = 4 + int(include_store) + int(include_supplier)
     autosize_columns(ws, name_col=name_col)
     ws.column_dimensions["A"].width = 6
 
@@ -1067,6 +1102,8 @@ def _build_store_matrix(wb: Workbook, subset: pd.DataFrame) -> None:
     headers = [
         "Поставщик",
         "Альтернативный поставщик",
+        "Код",
+        "Артикул",
         "Наименование",
         "Штрихкод",
         "Квант",
@@ -1097,6 +1134,8 @@ def _build_store_matrix(wb: Workbook, subset: pd.DataFrame) -> None:
             {
                 "supplier": safe_str(row.get("supplier_name", "")),
                 "alt_supplier": safe_str(row.get("alt_supplier", "")),
+                "code": display_code(row),
+                "article": display_article(row),
                 "name": safe_str(row.get("name", "")),
                 "barcode": safe_str(row.get("barcode", "")),
                 "quantum": int(row.get("quantum", 1) or 1),
@@ -1117,6 +1156,8 @@ def _build_store_matrix(wb: Workbook, subset: pd.DataFrame) -> None:
         vals = [
             item["supplier"],
             item["alt_supplier"],
+            item.get("code", ""),
+            item.get("article", ""),
             item["name"],
             item["barcode"],
             item["quantum"],
@@ -1126,11 +1167,11 @@ def _build_store_matrix(wb: Workbook, subset: pd.DataFrame) -> None:
         for c, v in enumerate(vals, 1):
             cell = ws.cell(row=r, column=c, value=v)
             cell.border = THIN
-            if c in (1, 2, 3):
+            if c in (1, 2, 5):
                 cell.alignment = ALIGN_WRAP
-            if c == 5:
+            if c == 7:
                 cell.fill = FILL_EDIT
-            if 6 <= c <= 5 + len(stores) and v:
+            if 8 <= c <= 7 + len(stores) and v:
                 cell.fill = FILL_EDIT
             if c >= len(vals) - 1:
                 cell.fill = FILL_FORMULA
@@ -1138,12 +1179,14 @@ def _build_store_matrix(wb: Workbook, subset: pd.DataFrame) -> None:
                 cell.number_format = "#,##0.00"
         ws.row_dimensions[r].height = 28
         r += 1
-    ws.freeze_panes = "F4"
+    ws.freeze_panes = "H4"
     ws.column_dimensions["A"].width = 28
     ws.column_dimensions["B"].width = 32
-    ws.column_dimensions["C"].width = 55
+    ws.column_dimensions["C"].width = 14
     ws.column_dimensions["D"].width = 16
-    ws.column_dimensions["E"].width = 10
+    ws.column_dimensions["E"].width = 55
+    ws.column_dimensions["F"].width = 16
+    ws.column_dimensions["G"].width = 10
 
 
 def _build_transfer_sheet(
@@ -1162,6 +1205,7 @@ def _build_transfer_sheet(
         "Со склада",
         "В магазин",
         "Приоритет",
+        "Код",
         "Артикул",
         "Наименование",
         "Штрихкод",
@@ -1205,7 +1249,7 @@ def _build_transfer_sheet(
             "под текущую потребность магазинов, либо детализация не по магазинам."
         )
         ws.merge_cells(start_row=4, start_column=1, end_row=4, end_column=len(titles))
-        autosize_columns(ws, name_col=6)
+        autosize_columns(ws, name_col=7)
         return
 
     view = transfers.sort_values(
@@ -1229,7 +1273,8 @@ def _build_transfer_sheet(
             safe_str(row.get("from_store", "Склад основной1")),
             safe_str(row.get("to_store", "")),
             int(row.get("priority_rank", 0) or 0),
-            safe_str(row.get("sku", "")),
+            display_code(row),
+            display_article(row),
             safe_str(row.get("name", "")),
             safe_str(row.get("barcode", "")),
             safe_str(row.get("uom", "")),
@@ -1250,11 +1295,11 @@ def _build_transfer_sheet(
         for c, v in enumerate(vals, 1):
             cell = ws.cell(row=r, column=c, value=v)
             cell.border = THIN
-            if c == 6:
+            if c == 7:
                 cell.alignment = ALIGN_WRAP
-            if c in (9, 10):
+            if c in (10, 11):
                 cell.fill = FILL_EDIT
-            if c in (18, 19):
+            if c in (19, 20):
                 cell.fill = FILL_FORMULA
                 cell.number_format = "#,##0.00"
         ws.row_dimensions[r].height = 28
@@ -1265,15 +1310,15 @@ def _build_transfer_sheet(
         ws.cell(row=tot, column=c).fill = FILL_HEADER
         ws.cell(row=tot, column=c).font = FONT_HEADER
         ws.cell(row=tot, column=c).border = THIN
-    ws.cell(row=tot, column=10, value=total_qty)
-    sum_cell = ws.cell(row=tot, column=19, value=round(total_sum, 2))
+    ws.cell(row=tot, column=11, value=total_qty)
+    sum_cell = ws.cell(row=tot, column=20, value=round(total_sum, 2))
     sum_cell.number_format = "#,##0.00"
 
     ws.auto_filter.ref = f"A3:{get_column_letter(len(titles))}{n + 3}"
     ws.freeze_panes = "A4"
-    autosize_columns(ws, name_col=6)
+    autosize_columns(ws, name_col=7)
     ws.column_dimensions["A"].width = 6
-    ws.column_dimensions["F"].width = 55
+    ws.column_dimensions["G"].width = 55
 
 
 def _build_store_to_store_transfer_sheet(
@@ -1292,6 +1337,7 @@ def _build_store_to_store_transfer_sheet(
         "Из магазина",
         "В магазин",
         "Приоритет",
+        "Код",
         "Артикул",
         "Наименование",
         "Штрихкод",
@@ -1337,7 +1383,7 @@ def _build_store_to_store_transfer_sheet(
             "по одним и тем же SKU, либо детализация не по магазинам."
         )
         ws.merge_cells(start_row=4, start_column=1, end_row=4, end_column=len(titles))
-        autosize_columns(ws, name_col=6)
+        autosize_columns(ws, name_col=7)
         return
 
     view = transfers.sort_values(
@@ -1361,7 +1407,8 @@ def _build_store_to_store_transfer_sheet(
             safe_str(row.get("from_store", "")),
             safe_str(row.get("to_store", "")),
             int(row.get("priority_rank", 0) or 0),
-            safe_str(row.get("sku", "")),
+            display_code(row),
+            display_article(row),
             safe_str(row.get("name", "")),
             safe_str(row.get("barcode", "")),
             safe_str(row.get("uom", "")),
@@ -1384,11 +1431,11 @@ def _build_store_to_store_transfer_sheet(
         for c, v in enumerate(vals, 1):
             cell = ws.cell(row=r, column=c, value=v)
             cell.border = THIN
-            if c == 6:
+            if c == 7:
                 cell.alignment = ALIGN_WRAP
-            if c in (9, 10):
+            if c in (10, 11):
                 cell.fill = FILL_EDIT
-            if c in (20, 21):
+            if c in (21, 22):
                 cell.fill = FILL_FORMULA
                 cell.number_format = "#,##0.00"
         ws.row_dimensions[r].height = 28
@@ -1399,13 +1446,13 @@ def _build_store_to_store_transfer_sheet(
         ws.cell(row=tot, column=c).fill = FILL_HEADER
         ws.cell(row=tot, column=c).font = FONT_HEADER
         ws.cell(row=tot, column=c).border = THIN
-    ws.cell(row=tot, column=10, value=total_qty)
-    sum_cell = ws.cell(row=tot, column=21, value=round(total_sum, 2))
+    ws.cell(row=tot, column=11, value=total_qty)
+    sum_cell = ws.cell(row=tot, column=22, value=round(total_sum, 2))
     sum_cell.number_format = "#,##0.00"
 
     ws.auto_filter.ref = f"A3:{get_column_letter(len(titles))}{n + 3}"
     ws.freeze_panes = "A4"
-    autosize_columns(ws, name_col=6)
+    autosize_columns(ws, name_col=7)
     ws.column_dimensions["A"].width = 6
-    ws.column_dimensions["F"].width = 55
+    ws.column_dimensions["G"].width = 55
     ws.column_dimensions["K"].width = 28

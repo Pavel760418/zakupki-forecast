@@ -758,14 +758,18 @@ def attach_supplier_attributes(
             if cand and cand in lookup:
                 hit = lookup[cand]
                 break
+        # Поставщик и цена из отчёта 1С (ОтчетТоварыОСГ / остатки с ценами) имеют приоритет.
+        file_supplier = safe_str(row.get("supplier_name", "")).strip()
+        file_price = float(row.get("purchase_price", 0) or 0)
         if hit:
-            suppliers.append(safe_str(hit["supplier_name"]))
+            supplier = file_supplier if file_supplier and file_supplier != "Не сопоставлен" else safe_str(hit["supplier_name"])
             barcodes.append(safe_str(row.get("barcode")) or safe_str(hit["barcode"]))
-            price = float(hit["purchase_price"] or 0)
+            price = file_price if file_price > 0 else float(hit["purchase_price"] or 0)
         else:
-            suppliers.append("Не сопоставлен")
+            supplier = file_supplier or "Не сопоставлен"
             barcodes.append(safe_str(row.get("barcode")))
-            price = 0.0
+            price = file_price
+        suppliers.append(supplier)
         if price <= 0:
             stock = float(row.get("stock", 0) or 0)
             stock_amt = float(row.get("stock_amount", 0) or 0)
@@ -780,6 +784,10 @@ def attach_supplier_attributes(
     out["supplier_name"] = suppliers
     out["barcode"] = barcodes
     out["purchase_price"] = prices
+    if "retail_price" not in out.columns:
+        out["retail_price"] = 0.0
+    else:
+        out["retail_price"] = pd.to_numeric(out["retail_price"], errors="coerce").fillna(0.0)
     out["order_sum"] = out.get("recommended_order", 0) * out["purchase_price"] if "recommended_order" in out.columns else 0.0
     out["alt_supplier"] = [
         alternative_suppliers_for_row(
