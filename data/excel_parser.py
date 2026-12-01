@@ -8,6 +8,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
+from data.identity import identity_key
 from data.store_utils import canon_store_name, store_key
 from utils.helpers import normalize_text, safe_float, safe_str
 
@@ -40,24 +41,34 @@ EXCEL_ENGINES: Tuple[Optional[str], ...] = ("openpyxl", "calamine", "xlrd")
 # Primary candidates from new 1C templates
 STOCK_ALIASES: Dict[str, Sequence[str]] = {
     "name": ("номенклатура", "наименование", "товар"),
-    "code": ("код", "код номенклатуры"),
+    "code": ("код товара", "код номенклатуры", "код"),
     "article": ("артикул", "sku"),
     "barcode": ("штрих-код", "штрихкод"),
-    "group": ("входит в группу", "группа"),
-    "qty": ("количество", "остаток", "в наличии"),
-    "amount": ("сумма", "стоимость"),
+    "group": ("категория (группа)", "входит в группу", "категория", "группа"),
+    "qty": ("остаток, кол-во", "количество", "остаток", "в наличии"),
+    "amount": ("сумма учётная", "сумма"),
     "uom": ("единица", "ед. изм", "ед."),
     "warehouse": ("склад", "место хранения", "магазин", "подразделение", "торговая точка"),
+    "supplier": ("поставщик (последнее поступление)", "поставщик"),
+    "purchase_price": (
+        "цена последнего поступления",
+        "последняя цена поступления",
+        "цена приходная",
+        "цена закупки",
+        "цена учётная",
+        "цена с ндс (расчётно)",
+    ),
+    "retail_price": ("цена розничная",),
 }
 
 SALES_ALIASES: Dict[str, Sequence[str]] = {
     "name": ("номенклатура", "наименование", "товар"),
-    "code": ("код", "код номенклатуры"),
+    "code": ("код товара", "код номенклатуры", "код"),
     "article": ("артикул", "sku"),
     "barcode": ("штрих-код", "штрихкод"),
-    "group": ("входит в группу", "группа"),
-    "qty": ("количество", "продажи", "продано", "кол-во"),
-    "amount": ("сумма", "выручка", "стоимость"),
+    "group": ("категория (группа)", "входит в группу", "категория", "группа"),
+    "qty": ("продажи, шт", "количество", "продажи", "продано", "кол-во"),
+    "amount": ("продажи, руб (розничные цены, с ндс)", "выручка с ндс", "сумма", "выручка", "стоимость"),
     "date": ("дата", "период", "день"),
     "uom": ("единица", "ед. изм", "ед."),
     "warehouse": ("склад", "место хранения", "магазин", "подразделение", "торговая точка"),
@@ -95,10 +106,14 @@ def _open_excel(path: Path) -> Tuple[Optional[str], pd.ExcelFile]:
 
 
 def _read_sheet_raw(xl: pd.ExcelFile, sheet_name: str) -> pd.DataFrame:
+    """Читает лист целиком, включая скрытые столбцы пользователя."""
+    # dtype=object: числа и строки как в файле, без скрытого преобразования «7,200»→7.2.
+    # Скрытые столбцы Excel pandas не отбрасывает — их нельзя терять при разборе.
     raw = pd.read_excel(xl, sheet_name=sheet_name, header=None, dtype=object)
     if raw is None or raw.empty:
         return pd.DataFrame()
-    # Keep original row indexes for accurate diagnostics/header positions.
+    # Не удаляем столбцы: скрытый столбец с редкими значениями должен сохраниться.
+    # Пустые с краёв уберём только если во всём столбце нет ни заголовка, ни данных.
     raw = raw.dropna(axis=1, how="all")
     return raw
 
@@ -197,19 +212,42 @@ def _compose_headers(raw: pd.DataFrame, header_row: int) -> List[str]:
 
 
 def _alias_hits_column(col: str, alias: str) -> bool:
-    """Match alias to a header. Do not use 'col in alias' — «код» ложно цеплялся к «штрихкод»."""
+    """Match alias to a header. Короткие алиасы («код») не должны цепляться к «штрихкод»."""
     if not col or not alias:
         return False
     a = alias.casefold()
     c = col.casefold()
-    return c == a or a in c
+    if c == a or c.startswith(a + " ") or c.endswith(" " + a) or f" {a} " in f" {c} ":
+        return True
+    # Более длинный алиас может быть началом заголовка: «остаток» в «остаток, кол-во»
+    if len(a) >= 5 and (c.startswith(a) or a in c):
+        # отсекаем ложные вхождения: «стоимость» ⊂ «себестоимость», «код» ⊂ «штрихкод»
+        if a in {"стоимость"} and "себестоимость" in c and "сумма" not in c:
+            return False
+        if a == "код" and "штрих" in c:
+            return False
+        return True
+    return False
 
 
 def map_input_columns(columns: List[str], aliases: Dict[str, Sequence[str]]) -> Dict[str, str]:
     """Map canonical keys to detected physical column names."""
     mapping: Dict[str, str] = {}
-    # Штрихкод раньше кода — более длинный алиас не должен проигрывать «код».
-    key_order = [k for k in aliases if k == "barcode"] + [k for k in aliases if k != "barcode"]
+    # Сначала длинные/специфичные ключи, чтобы «код» не цеплялся к «штрихкод»,
+    # а «цена розничная» не отдавалась полю закупочной цены.
+    preferred = [
+        "barcode",
+        "retail_price",
+        "purchase_price",
+        "supplier",
+        "code",
+        "article",
+        "qty",
+        "amount",
+        "name",
+        "warehouse",
+    ]
+    key_order = [k for k in preferred if k in aliases] + [k for k in aliases if k not in preferred]
     used_cols: set[str] = set()
     for canonical in key_order:
         names = aliases[canonical]
@@ -231,6 +269,7 @@ def _column_positions(columns: List[str]) -> Dict[str, List[int]]:
 
 
 def _choose_sku(*values: object) -> str:
+    """Собирает идентификатор из переданных значений в заданном порядке."""
     for value in values:
         text = safe_str(value).strip()
         if text:
@@ -238,13 +277,26 @@ def _choose_sku(*values: object) -> str:
     return ""
 
 
-def _is_section_header(name: str, code: str, article: str, barcode: str) -> bool:
-    """Строка-группировка 1С: «Адлер» / «Обособленное подразделение Флагман» без кода товара."""
+def _choose_identity(code: str = "", article: str = "", barcode: str = "", name: str = "") -> str:
+    """Сопоставление: код, иначе артикул, иначе штрихкод, иначе наименование."""
+    return _choose_sku(code, article, barcode, name)
+
+
+def _is_section_header(
+    name: str, code: str, article: str, barcode: str, col_store: str = ""
+) -> bool:
+    """Строка-группировка 1С: «Адлер» / «Обособленное подразделение Флагман» без кода товара.
+
+    Если склад уже задан отдельной колонкой (отчёт ОСГ, плоская выгрузка),
+    строка без кода — это товар без кода, а не заголовок группы.
+    """
     if not name:
         return False
     low = name.casefold()
     if "итог" in low or low.startswith("*"):
         return True
+    if col_store:
+        return False
     return not (code or article or barcode)
 
 
@@ -286,6 +338,19 @@ def build_canonical_stock_df(
         col_series("warehouse").map(safe_str) if "warehouse" in mapping else pd.Series([""] * len(raw))
     )
     group_s = col_series("group").map(safe_str) if "group" in mapping else pd.Series([""] * len(raw))
+    supplier_s = (
+        col_series("supplier").map(safe_str) if "supplier" in mapping else pd.Series([""] * len(raw))
+    )
+    purchase_s = (
+        col_series("purchase_price").map(lambda x: safe_float(x, 0.0))
+        if "purchase_price" in mapping
+        else pd.Series([0.0] * len(raw))
+    )
+    retail_s = (
+        col_series("retail_price").map(lambda x: safe_float(x, 0.0))
+        if "retail_price" in mapping
+        else pd.Series([0.0] * len(raw))
+    )
 
     current_store = ""
     records: List[Dict[str, object]] = []
@@ -294,17 +359,17 @@ def build_canonical_stock_df(
         code = safe_str(code_s.iloc[i]).strip()
         article = safe_str(article_s.iloc[i]).strip()
         barcode = safe_str(barcode_s.iloc[i]).strip()
-        if _is_section_header(name, code, article, barcode):
+        col_store = canon_store_name(warehouse_s.iloc[i]) if i < len(warehouse_s) else ""
+        if _is_section_header(name, code, article, barcode, col_store):
             if "итог" in name.casefold() or name.startswith("*"):
                 continue
             current_store = canon_store_name(name)
             continue
-        sku = _choose_sku(article, code, barcode, name)
+        sku = _choose_identity(code, article, barcode, name)
         if not sku or "итог" in name.casefold():
             continue
         if name.casefold() in {"номенклатура", "наименование", "артикул", "код", "склад"}:
             continue
-        col_store = canon_store_name(warehouse_s.iloc[i]) if i < len(warehouse_s) else ""
         store = col_store or current_store
         qty = float(qty_s.iloc[i] or 0.0)
         if qty == 0.0 and not name:
@@ -321,13 +386,16 @@ def build_canonical_stock_df(
                 "uom": safe_str(uom_s.iloc[i]) if i < len(uom_s) else "",
                 "store": store,
                 "group": safe_str(group_s.iloc[i]) if i < len(group_s) else "",
+                "supplier_name": safe_str(supplier_s.iloc[i]).strip() if i < len(supplier_s) else "",
+                "purchase_price": float(purchase_s.iloc[i] or 0.0) if i < len(purchase_s) else 0.0,
+                "retail_price": float(retail_s.iloc[i] or 0.0) if i < len(retail_s) else 0.0,
             }
         )
 
     out = pd.DataFrame.from_records(records)
     if out.empty:
         return out
-    out["sku_key"] = out["sku"].map(normalize_text)
+    out["sku_key"] = out.apply(identity_key, axis=1)
     out["store"] = out["store"].map(lambda x: canon_store_name(x) if x else "")
     out["store_key"] = out["store"].map(store_key)
     out["warehouse"] = out["store"]
@@ -344,9 +412,12 @@ def build_canonical_stock_df(
             store=("store", "first"),
             warehouse=("store", "first"),
             barcode=("barcode", lambda s: next((x for x in s if safe_str(x)), "")),
-            article=("article", "first"),
-            code=("code", "first"),
+            article=("article", lambda s: next((x for x in s if safe_str(x)), "")),
+            code=("code", lambda s: next((x for x in s if safe_str(x)), "")),
             group=("group", "first"),
+            supplier_name=("supplier_name", lambda s: next((x for x in s if safe_str(x)), "")),
+            purchase_price=("purchase_price", lambda s: next((safe_float(x) for x in s if safe_float(x) > 0), 0.0)),
+            retail_price=("retail_price", lambda s: next((safe_float(x) for x in s if safe_float(x) > 0), 0.0)),
         )
         .reset_index(drop=True)
     )
@@ -423,20 +494,22 @@ def build_canonical_sales_df(
             code = safe_str(code_s.iloc[i]).strip()
             article = safe_str(article_s.iloc[i]).strip()
             barcode = safe_str(barcode_s.iloc[i]).strip()
-            if _is_section_header(name, code, article, barcode):
+            col_store = canon_store_name(warehouse_s.iloc[i]) if i < len(warehouse_s) else ""
+            if _is_section_header(name, code, article, barcode, col_store):
                 if "итог" not in name.casefold() and not name.startswith("*"):
                     current = canon_store_name(name)
                 stores.append("")
                 continue
-            col_store = canon_store_name(warehouse_s.iloc[i]) if i < len(warehouse_s) else ""
             stores.append(col_store or current)
         out = pd.DataFrame(
             {
                 "sku": [
-                    _choose_sku(article, code, barcode, name)
+                    _choose_identity(code, article, barcode, name)
                     for article, code, barcode, name in zip(article_s, code_s, barcode_s, name_s)
                 ],
                 "name": name_s,
+                "code": code_s.map(safe_str),
+                "article": article_s.map(safe_str),
                 "date": date_s,
                 "qty": qty_s,
                 "amount": amount_s,
@@ -445,7 +518,7 @@ def build_canonical_sales_df(
                 "store": stores,
             }
         )
-        out["sku_key"] = out["sku"].map(normalize_text)
+        out["sku_key"] = out.apply(identity_key, axis=1)
         out = out.dropna(subset=["date"])
         out = out[out["sku_key"] != ""].copy()
         out = out[~out["name"].str.casefold().str.contains("итог", na=False)].copy()
@@ -461,13 +534,14 @@ def build_canonical_sales_df(
         barcode = safe_str(barcode_s.iloc[r]).strip()
         group = safe_str(group_s.iloc[r]).strip() if r < len(group_s) else ""
 
-        if _is_section_header(name, code, article, barcode):
+        col_store = canon_store_name(warehouse_s.iloc[r]) if r < len(warehouse_s) else ""
+        if _is_section_header(name, code, article, barcode, col_store):
             if "итог" in name.casefold() or name.startswith("*"):
                 continue
             current_store = canon_store_name(name)
             continue
 
-        sku = _choose_sku(article, code, barcode, name)
+        sku = _choose_identity(code, article, barcode, name)
         if not sku or "итог" in name.casefold():
             continue
         if name.casefold() in {"номенклатура", "наименование", "артикул", "код", "склад"}:
@@ -487,6 +561,8 @@ def build_canonical_sales_df(
                 {
                     "sku": sku,
                     "name": name,
+                    "code": code,
+                    "article": article,
                     "date": day,
                     "qty": qty,
                     "amount": amount,
@@ -499,7 +575,7 @@ def build_canonical_sales_df(
     out = pd.DataFrame.from_records(records)
     if out.empty:
         raise ParserError("После разбора файл продаж не содержит валидных строк.")
-    out["sku_key"] = out["sku"].map(normalize_text)
+    out["sku_key"] = out.apply(identity_key, axis=1)
     out = out[out["sku_key"] != ""].copy()
     return _with_store(out.reset_index(drop=True))
 
@@ -537,7 +613,7 @@ def parse_stock_file(path: str | Path) -> Tuple[pd.DataFrame, ParseDiagnostics]:
         header_row=header_row + 1,
         recognized_columns=[c for c in columns if c],
         mapping=mapping,
-        join_keys_priority=["article", "code", "barcode", "name"],
+        join_keys_priority=["code", "article", "barcode", "name"],
     )
     return canonical, diagnostics
 
@@ -574,6 +650,6 @@ def parse_sales_file(path: str | Path) -> Tuple[pd.DataFrame, ParseDiagnostics]:
         header_row=header_row + 1,
         recognized_columns=[c for c in columns if c],
         mapping=mapping,
-        join_keys_priority=["article", "code", "barcode", "name"],
+        join_keys_priority=["code", "article", "barcode", "name"],
     )
     return canonical, diagnostics

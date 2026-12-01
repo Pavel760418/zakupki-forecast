@@ -8,8 +8,9 @@ from typing import Tuple
 import numpy as np
 import pandas as pd
 
+from data.identity import build_identity_alias_map, remap_sku_keys
 from data.store_utils import NETWORK_STORE_LABEL, UNKNOWN_STORE_LABEL, canon_store_name, store_key
-from utils.helpers import safe_str
+from utils.helpers import safe_float, safe_str
 
 logger = logging.getLogger("zakupki_forecast.merge")
 
@@ -61,7 +62,23 @@ def _ensure_store_cols(frame: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _ensure_identity_cols(frame: pd.DataFrame) -> pd.DataFrame:
+    out = frame.copy()
+    for col, default in (
+        ("code", ""),
+        ("article", ""),
+        ("supplier_name", ""),
+        ("purchase_price", 0.0),
+        ("retail_price", 0.0),
+        ("barcode", ""),
+    ):
+        if col not in out.columns:
+            out[col] = default
+    return out
+
+
 def _aggregate_stock(stock: pd.DataFrame, grain: str) -> pd.DataFrame:
+    stock = _ensure_identity_cols(stock)
     keys = ["sku_key"] if grain == GRAIN_NETWORK else ["sku_key", "store_key"]
     grouped = (
         stock.groupby(keys, as_index=False, dropna=False)
@@ -73,6 +90,11 @@ def _aggregate_stock(stock: pd.DataFrame, grain: str) -> pd.DataFrame:
             uom=("uom", "first") if "uom" in stock.columns else ("sku", "first"),
             barcode=("barcode", lambda s: next((safe_str(x) for x in s if safe_str(x)), "")),
             store=("store", "first"),
+            code=("code", lambda s: next((safe_str(x) for x in s if safe_str(x)), "")),
+            article=("article", lambda s: next((safe_str(x) for x in s if safe_str(x)), "")),
+            supplier_name=("supplier_name", lambda s: next((safe_str(x) for x in s if safe_str(x)), "")),
+            purchase_price=("purchase_price", lambda s: next((safe_float(x) for x in s if safe_float(x) > 0), 0.0)),
+            retail_price=("retail_price", lambda s: next((safe_float(x) for x in s if safe_float(x) > 0), 0.0)),
         )
     )
     if grain == GRAIN_NETWORK:
@@ -103,8 +125,11 @@ def build_product_frame(
     mid = date_from + pd.Timedelta(days=days // 2)
     grain = GRAIN_STORE if grain == GRAIN_STORE else GRAIN_NETWORK
 
-    stock = _ensure_store_cols(stock)
-    sales_period = _ensure_store_cols(sales_period)
+    stock = _ensure_store_cols(_ensure_identity_cols(stock))
+    sales_period = _ensure_store_cols(_ensure_identity_cols(sales_period))
+    alias = build_identity_alias_map([stock, sales_period])
+    stock = remap_sku_keys(stock, alias)
+    sales_period = remap_sku_keys(sales_period, alias)
     stock_agg = _aggregate_stock(stock, grain)
 
     group_keys = ["sku_key"] if grain == GRAIN_NETWORK else ["sku_key", "store_key"]
@@ -130,6 +155,8 @@ def build_product_frame(
                 last_sale_date=("date", "max"),
                 sku=("sku", "first"),
                 store=("store", "first"),
+                code=("code", lambda s: next((safe_str(x) for x in s if safe_str(x)), "")),
+                article=("article", lambda s: next((safe_str(x) for x in s if safe_str(x)), "")),
             )
         )
 
@@ -168,6 +195,20 @@ def build_product_frame(
     merged["sales_amount"] = merged["sales_amount"].fillna(0.0).astype(float)
     merged["uom"] = merged.get("uom", pd.Series([""] * len(merged))).fillna("").map(safe_str)
     merged["barcode"] = merged.get("barcode", pd.Series([""] * len(merged))).fillna("").map(safe_str)
+    for col in ("code", "article", "supplier_name"):
+        if col not in merged.columns:
+            merged[col] = ""
+        merged[col] = merged[col].fillna("").map(safe_str)
+        sales_col = f"{col}_sales"
+        if sales_col in merged.columns:
+            merged[col] = merged.apply(
+                lambda r, c=col, sc=sales_col: safe_str(r.get(c)) or safe_str(r.get(sc)),
+                axis=1,
+            )
+    for col in ("purchase_price", "retail_price"):
+        if col not in merged.columns:
+            merged[col] = 0.0
+        merged[col] = pd.to_numeric(merged[col], errors="coerce").fillna(0.0)
     if "store" not in merged.columns:
         merged["store"] = ""
     if "store_sales" in merged.columns:
